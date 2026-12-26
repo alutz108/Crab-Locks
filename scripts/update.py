@@ -69,10 +69,26 @@ def http_json(url, headers=None, tries=3):
             time.sleep(3 * (i + 1))
     raise RuntimeError(f"request failed: {last}")
 
+def _retry(fn, tries=4):
+    """Retry temporary failures (server busy, timeouts) with growing waits; give up on anything else right away."""
+    for i in range(tries):
+        try:
+            return fn()
+        except urllib.error.HTTPError as e:
+            if e.code not in (429, 500, 502, 503, 504) or i == tries - 1: raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError):
+            if i == tries - 1: raise
+        time.sleep(10 * (i + 1))
+
 def http_text(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "crab-locks-updater"})
-    with urllib.request.urlopen(req, timeout=90) as r:
-        return r.read().decode("utf-8")
+    def get():
+        req = urllib.request.Request(url, headers={"User-Agent": "crab-locks-updater"})
+        with urllib.request.urlopen(req, timeout=90) as r:
+            return r.read().decode("utf-8")
+    return _retry(get)
+
+def download(url, path):
+    return _retry(lambda: urllib.request.urlretrieve(url, path))
 
 def med(vals, price=False):
     v = [x for x in vals if isinstance(x, (int, float))]
@@ -1044,12 +1060,25 @@ def pb_name(sport, full, candidates):
             if best is None or len(c) > len(best): best = c
     return best
 
+PB_STATE = {}   # filled from state.json in main(): {"day": {sport: yyyymmdd}, "blocked": yyyymm}
 def pull_splits(sport, test=False):
     if not PLAYBOOK_KEY:
         say(f"  {sport} public betting: no PLAYBOOK_API_KEY, skipping"); return
+    month, today = int(TODAY.strftime("%Y%m")), int(TODAY.strftime("%Y%m%d"))
+    if PB_STATE.get("blocked") == month:
+        say(f"  {sport} public betting: Playbook’s free monthly limit is used up; resumes on the 1st"); return
+    if not test and PB_STATE.setdefault("day", {}).get(sport) == today:
+        say(f"  {sport} public betting: already pulled today"); return
     if STATS["pb_left"] is not None and STATS["pb_left"] < 15:
         say(f"  {sport} public betting: only {STATS['pb_left']} Playbook units left this month; skipping to stay under the free limit"); return
-    rows = pb_fetch(sport)
+    try:
+        rows = pb_fetch(sport)
+    except RuntimeError as e:
+        if "429" in str(e):
+            PB_STATE["blocked"] = month
+            say(f"  {sport} public betting: Playbook’s free monthly limit is used up; resumes on the 1st"); return
+        raise
+    if not test: PB_STATE.setdefault("day", {})[sport] = today
     store = load(f"splits/{sport}.json", {"games": {}})
     ours = games_today(sport) if sport in ("NCAAF", "NCAAB") else []
     names = sorted({n for pair in ours for n in pair} | {k.split("|")[1] for k in store["games"]} | {k.split("|")[2] for k in store["games"]})
@@ -1278,8 +1307,9 @@ def cbb_metrics():
 # ------------------------------------------------------------------ Crab Locks model (NFL, NCAAF)
 def _team_games_nfl(y):
     req = urllib.request.Request(NFLV_PBP.format(y=y), headers={"User-Agent": "crab-locks-updater"})
-    with urllib.request.urlopen(req, timeout=240) as r:
-        rows = csv.DictReader(io.StringIO(gzip.decompress(r.read()).decode("utf-8")))
+    def get():
+        with urllib.request.urlopen(req, timeout=240) as r: return r.read()
+    rows = csv.DictReader(io.StringIO(gzip.decompress(_retry(get)).decode("utf-8")))
     agg = {}
     for x in rows:
         if x.get("pass") != "1" and x.get("rush") != "1": continue
@@ -1298,7 +1328,7 @@ def _team_games_cfb(y, order_of):
     import pyarrow.parquet as pq
     url = f"https://github.com/sportsdataverse/sportsdataverse-data/releases/download/cfbfastR_cfb_pbp/play_by_play_{y}.parquet"
     path = os.path.join(ROOT, f".cfb_pbp_{y}.parquet")
-    urllib.request.urlretrieve(url, path)
+    download(url, path)
     t = pq.read_table(path, columns=["game_id", "season", "pos_team", "def_pos_team", "EPA", "success", "pass", "rush"]).to_pylist()
     os.remove(path)
     agg = {}
@@ -1335,7 +1365,7 @@ def model_predictions_cbb():
     for es in (y, y + 1):   # ESPN labels college basketball seasons by their ending year
         path = os.path.join(ROOT, f".mbb_box_{es}.parquet")
         try:
-            urllib.request.urlretrieve(f"https://raw.githubusercontent.com/sportsdataverse/hoopR-mbb-data/main/mbb/team_box/parquet/team_box_{es}.parquet", path)
+            download(f"https://raw.githubusercontent.com/sportsdataverse/hoopR-mbb-data/main/mbb/team_box/parquet/team_box_{es}.parquet", path)
             box += pq.read_table(path, columns=cols).to_pylist()
         finally:
             if os.path.exists(path): os.remove(path)
@@ -1596,7 +1626,7 @@ def nba_props_data():
     def box(label):
         path = os.path.join(ROOT, f".nba_pbox_{label}.parquet")
         try:
-            urllib.request.urlretrieve(f"https://raw.githubusercontent.com/sportsdataverse/hoopR-nba-data/main/nba/player_box/parquet/player_box_{label}.parquet", path)
+            download(f"https://raw.githubusercontent.com/sportsdataverse/hoopR-nba-data/main/nba/player_box/parquet/player_box_{label}.parquet", path)
             return PN.rows_from_box(pq.read_table(path).to_pylist())
         finally:
             if os.path.exists(path): os.remove(path)
@@ -1704,6 +1734,10 @@ def main():
         try:
             return fn()
         except Exception as e:
+            msg = str(e)
+            if any(x in msg for x in ("429", "503", "502", "504", "max_conn", "timed out", "Temporary failure", "limit reached")):
+                say(f"  · {label} skipped this run (free-plan limit or the source was busy; it will try again next run): {msg[:120]}")
+                return None
             failures += 1
             say(f"  ! {label} failed: {e}")
             return None
@@ -1790,8 +1824,10 @@ def main():
             else:
                 seasons = [cur]
             guard(f"{sp} line check", lambda sp=sp, seasons=seasons: flag_reversed_lines(sp, seasons))
+    PB_STATE.update(state.get("playbook", {}))
     for sp in [x for x in splits_plan(morning=not args.odds_only) if x in sports or args.odds_only]:
         guard(f"{sp} public betting", lambda sp=sp: pull_splits(sp))
+    state["playbook"] = PB_STATE
     save("state.json", state, pretty=True)
     write_index(state)
     say(f"Done. CFBD/CBBD calls this run: {STATS['cfbd_calls']}. Odds API credits left: {STATS['odds_credits_left']}")
