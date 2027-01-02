@@ -1248,7 +1248,11 @@
  "zero_fix_v1_NCAAF": 1,
  "zero_fix_v1_NCAAB": 1,
  "playbook": {
-  "day": {},
+  "day": {
+   "NCAAF": 20270101,
+   "NBA": 20270101,
+   "NCAAB": 20270101
+  },
   "blocked": 202612
  }
 }
